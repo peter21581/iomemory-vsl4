@@ -55,6 +55,7 @@
 #include <linux/blkdev.h>
 #include <kblock_meta.h>
 #include <kfio_meta.h>
+#include <linux/completion.h>
 #include <linux/bio-integrity.h>
 
 /* should these not be in a header file? */
@@ -130,7 +131,7 @@ int iodrive_barrier_sync = 0;
 
 extern int enable_discard;
 
-#define bio_flags(bio) ((bio)->bi_opf & REQ_OP_MASK)
+#define bio_flags(bio) ((bio)->bi_opf & ~REQ_OP_MASK)
 
 extern int kfio_sgl_map_bio(kfio_sg_list_t *sgl, struct bio *bio);
 
@@ -746,6 +747,10 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
     blk_queue_flag_set(BLK_FEAT_WRITE_CACHE, rq);
 #endif
 
+#ifdef QUEUE_FLAG_FUA
+    blk_queue_flag_set(QUEUE_FLAG_FUA, rq);
+#endif
+
 #ifdef QUEUE_FLAG_NONROT
     blk_queue_flag_set(QUEUE_FLAG_NONROT, rq);
 #else
@@ -1058,9 +1063,15 @@ static void kfio_dump_bio(const char *msg, struct bio * const bio)
     infprint("%s: integrity: %p", msg, bio_integrity(bio) );
 }
 
+/* Only REQ_FUA makes a write synchronous on the card; REQ_SYNC is a scheduling hint. */
 static unsigned long __kfio_bio_sync(struct bio *bio)
 {
-    return bio_flags(bio) == REQ_SYNC;
+    return (bio->bi_opf & REQ_FUA) != 0;
+}
+
+static int kfio_bio_has_preflush(struct bio *bio)
+{
+    return (bio->bi_opf & REQ_PREFLUSH) != 0;
 }
 
 static unsigned long __kfio_bio_atomic(struct bio *bio)
@@ -1134,6 +1145,12 @@ static int kfio_kbio_add_bio(struct kfio_bio *fbio, struct bio *bio)
     int error;
 
     if (kfio_bio_is_discard(bio))
+    {
+        return 1;
+    }
+
+    // Don't merge flush or FUA requests: only kfio_map_to_fbio() acts on those flags.
+    if (bio->bi_opf & (REQ_PREFLUSH | REQ_FUA))
     {
         return 1;
     }
@@ -1365,21 +1382,79 @@ fail:
     complete_bio_chain(first_bio, ret);
 }
 
+/* Turns an fbio into a cache flush that a card without powercut protection obeys. */
+static void kfio_fbio_set_flush(struct kfio_bio *fbio)
+{
+    fbio->fbio_cmd = KBIO_CMD_FLUSH;
+    fbio->fbio_range.base = 0;
+    fbio->fbio_range.length = 0;
+    fbio->fbio_flags |= KBIO_FLG_SYNC;
+}
+
+struct kfio_preflush_wait
+{
+    struct completion done;
+    int               error;
+};
+
+// Ends the flush kfio_submit_preflush() is waiting for.
+static void kfio_preflush_completor(struct kfio_bio *fbio, uint64_t bytes_complete, int error)
+{
+    struct kfio_preflush_wait *wait = (struct kfio_preflush_wait *)fbio->fbio_parameter;
+
+    wait->error = error;
+    complete(&wait->done);
+}
+
+/* Flushes the card's cache for a REQ_PREFLUSH bio and waits: its data must not be sent before the flush is done. Sleeps. */
+static int kfio_submit_preflush(struct fio_bdev *bdev, struct bio *bio)
+{
+    struct kfio_preflush_wait wait;
+    struct kfio_bio *fbio;
+
+    fbio = kfio_bio_alloc(bdev);
+    if (fbio == NULL)
+    {
+        return -ENOMEM;
+    }
+
+    init_completion(&wait.done);
+    wait.error = 0;
+
+    fbio->fbio_flags = 0;
+    kfio_fbio_set_flush(fbio);
+    fbio->fbio_completor = kfio_preflush_completor;
+    fbio->fbio_parameter = (uintptr_t)&wait;
+    kfio_set_comp_cpu(fbio, bio);
+
+    kfio_bio_submit(fbio);
+    wait_for_completion(&wait.done);
+
+    return wait.error;
+}
+
 static struct kfio_bio *kfio_map_to_fbio(struct request_queue *queue, struct bio *bio)
 {
     struct kfio_disk *disk = queue->queuedata;
     struct fio_bdev  *bdev = disk->bdev;
     struct kfio_bio       *fbio;
     int error;
+    int empty_flush = kfio_bio_has_preflush(bio) && BI_SIZE(bio) == 0;
 #if ENABLE_LAT_RECORD
     uint64_t         ts = kfio_rdtsc();
 #endif
 
-    if ((BI_SECTOR(bio) * KERNEL_SECTOR_SIZE % bdev->bdev_block_size != 0) ||
-        (BI_SIZE(bio) % bdev->bdev_block_size != 0))
+    if (!empty_flush &&
+        ((BI_SECTOR(bio) * KERNEL_SECTOR_SIZE % bdev->bdev_block_size != 0) ||
+         (BI_SIZE(bio) % bdev->bdev_block_size != 0)))
     {
         engprint("Rejecting malformed bio %p sector %lu size 0x%08x flags 0x%08lx op 0x%08x op_flags 0x%04x\n", bio,
                  (unsigned long)BI_SECTOR(bio), BI_SIZE(bio), (unsigned long) bio->bi_flags, bio_op(bio), bio_flags(bio));
+        return NULL;
+    }
+
+    if (!empty_flush && kfio_bio_has_preflush(bio) && kfio_submit_preflush(bdev, bio) != 0)
+    {
         return NULL;
     }
 
@@ -1401,15 +1476,22 @@ static struct kfio_bio *kfio_map_to_fbio(struct request_queue *queue, struct bio
     // Convert Linux bio to Fusion-io bio and send it down to processing.
     fbio->fbio_flags = 0;
 
-    fbio->fbio_range.base = linux_bio_get_bid(bdev, bio);
-    fbio->fbio_range.length = linux_bio_get_blen(bdev, bio);
+    if (!empty_flush)
+    {
+        fbio->fbio_range.base = linux_bio_get_bid(bdev, bio);
+        fbio->fbio_range.length = linux_bio_get_blen(bdev, bio);
+    }
 
     fbio->fbio_completor = kfio_bio_completor;
     fbio->fbio_parameter = (uintptr_t)bio;
 
     kfio_set_comp_cpu(fbio, bio);
 
-    if (kfio_bio_is_discard(bio))
+    if (empty_flush)
+    {
+        kfio_fbio_set_flush(fbio);
+    }
+    else if (kfio_bio_is_discard(bio))
     {
         fbio->fbio_cmd = KBIO_CMD_DISCARD;
     }
