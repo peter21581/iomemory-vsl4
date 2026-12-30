@@ -593,6 +593,7 @@ struct kfio_blk_add_disk_param
     struct fusion_work_struct work;
     struct kfio_disk *disk;
     bool              done;
+    int               error;
 };
 
 /*
@@ -603,7 +604,12 @@ static void kfio_blk_add_disk(fusion_work_struct_t *work)
     struct kfio_blk_add_disk_param *param = container_of(work, struct kfio_blk_add_disk_param, work);
     struct kfio_disk *disk = param->disk;
 
-    ADD_DISK
+    param->error = ADD_DISK(disk->gd);
+    if (param->error != 0)
+    {
+        errprint_all(ERRID_LINUX_KBLK_ADD_DISK, "%s: add_disk failed: %d\n",
+                     disk->gd->disk_name, param->error);
+    }
 
     /* Tell waiter we are done. */
     fusion_cv_lock_irq(&disk->state_lk);
@@ -719,6 +725,7 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
 #if KFIOC_X_BLK_ALLOC_DISK_HAS_QUEUE_LIMITS
     struct queue_limits   lim;
 #endif
+    int                   add_error;
 
     disk = bdev->bdev_gd;
     if (disk == NULL)
@@ -756,8 +763,11 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
             // &disk->tag_set should be a variable here...
             disk->rq = BLK_MQ_ALLOC_QUEUE
 
-            if (IS_ERR(disk->rq))
-                goto err; // maybe move error handler to another function with extra logging?
+            if (IS_ERR_OR_NULL(disk->rq))
+            {
+                disk->rq = NULL;
+                goto err;
+            }
 
             // success: manually add our preferred NUMA node and driver data now.
             disk->tag_set.numa_node = bdev->bdev_numa_node;
@@ -772,8 +782,11 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
         }
         case USE_QUEUE_NONE:
             disk->rq = kfio_alloc_queue(disk, bdev->bdev_numa_node);
-            if (IS_ERR(disk->rq))
-                goto err; // maybe move error handler to another function with extra logging?
+            if (IS_ERR_OR_NULL(disk->rq))
+            {
+                disk->rq = NULL;
+                goto err;
+            }
             break;
         default:
             goto err; // this should not happen
@@ -844,6 +857,7 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
 
         param->disk = disk;
         param->done = false;
+        param->error = 0;
         fusion_schedule_work(&param->work);
 
         /* Wait for work thread to expose our disk. */
@@ -856,12 +870,21 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
 
         fusion_destroy_work(&param->work);
 
+        add_error = param->error;
         kfio_free(param, sizeof(*param));
+
+        if (add_error != 0)
+        {
+            PUT_UNADDED_DISK(disk->gd);
+            disk->gd = NULL;
+            linux_bdev_hide_disk(bdev, KFIO_DISK_OP_SHUTDOWN | KFIO_DISK_OP_FORCE);
+            return add_error;
+        }
     }
     else
     {
         /* Release gendisk allocated above. */
-        put_disk(disk->gd);
+        PUT_UNADDED_DISK(disk->gd);
 
         /*
          * Break the link, so that linux_bdev_hid_disk does not attempt to
@@ -883,7 +906,9 @@ static int linux_bdev_expose_disk(struct fio_bdev *bdev)
     return 0;
 
 err:
-    /* Undo work done so far. */
+    /* Undo work done so far. The disk was not added, so hide must not delete it. */
+    PUT_UNADDED_DISK(disk->gd);
+    disk->gd = NULL;
     linux_bdev_hide_disk(bdev, KFIO_DISK_OP_SHUTDOWN | KFIO_DISK_OP_FORCE);
     return -ENOMEM;
 }
@@ -909,16 +934,19 @@ static int linux_bdev_hide_disk(struct fio_bdev *bdev, uint32_t opflags)
 
         fusion_spin_lock_irqsave(&disk->queue_lock);
 
-        /* Stop delivery of new io from user. */
-        set_bit(QUEUE_FLAG_DYING, &disk->rq->queue_flags);
-
-        /*
-         * Prevent request_fn callback from interfering with
-         * the queue shutdown.
-         */
-        if (disk->rq->mq_ops)
+        if (disk->rq != NULL)
         {
-            blk_mq_stop_hw_queues(disk->rq);
+            /* Stop delivery of new io from user. */
+            set_bit(QUEUE_FLAG_DYING, &disk->rq->queue_flags);
+
+            /*
+             * Prevent request_fn callback from interfering with
+             * the queue shutdown.
+             */
+            if (disk->rq->mq_ops)
+            {
+                blk_mq_stop_hw_queues(disk->rq);
+            }
         }
 
         /*
@@ -1014,7 +1042,7 @@ static int linux_bdev_hide_disk(struct fio_bdev *bdev, uint32_t opflags)
     {
         // blk_cleanup_queue(disk->rq);
 
-        if (use_workqueue == USE_QUEUE_MQ)
+        if (disk->use_workqueue == USE_QUEUE_MQ)
         {
             blk_mq_free_tag_set(&disk->tag_set);
         }
